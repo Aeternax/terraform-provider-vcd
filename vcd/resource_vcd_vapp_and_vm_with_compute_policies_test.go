@@ -3,9 +3,12 @@
 package vcd
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/resource"
+	"github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
 )
 
 func TestAccVcdVAppAndVmWithComputePolicies(t *testing.T) {
@@ -64,6 +67,35 @@ func TestAccVcdVAppAndVmWithComputePolicies(t *testing.T) {
 	debugPrintf("#[DEBUG] CONFIGURATION 4: %s\n", changeToPlacementPolicyHcl)
 	debugPrintf("#[DEBUG] CONFIGURATION 5: %s\n", bothPoliciesHcl)
 
+	// Step 4 must power cycle both VMs, as it enables power_cycle_on_placement_policy_change while it changes the
+	// placement policy. The VMs are powered on before and after, so count the tasks that stopped each VM.
+	vmNames := []string{t.Name() + "_vm", t.Name() + "_vapp_vm"}
+	stoppedBeforeStep4 := map[string]int{}
+	var stoppedBeforeStep4Err error
+	countStoppedBeforeStep4 := func() {
+		for _, vmName := range vmNames {
+			stoppedBeforeStep4[vmName], stoppedBeforeStep4Err = countVmStoppedTasks(t.Name(), vmName)
+			if stoppedBeforeStep4Err != nil {
+				return
+			}
+		}
+	}
+	checkStoppedInStep4 := func(s *terraform.State) error {
+		if stoppedBeforeStep4Err != nil {
+			return fmt.Errorf("error counting stop tasks before the placement policy change: %s", stoppedBeforeStep4Err)
+		}
+		for _, vmName := range vmNames {
+			stopped, err := countVmStoppedTasks(t.Name(), vmName)
+			if err != nil {
+				return err
+			}
+			if stopped <= stoppedBeforeStep4[vmName] {
+				return fmt.Errorf("VM %s was not powered off for the placement policy change", vmName)
+			}
+		}
+		return nil
+	}
+
 	resource.Test(t, resource.TestCase{
 		ProviderFactories: testAccProviders,
 		CheckDestroy:      testAccCheckVcdStandaloneVmDestroyByVdc(t.Name()),
@@ -109,8 +141,10 @@ func TestAccVcdVAppAndVmWithComputePolicies(t *testing.T) {
 				),
 			},
 			{
-				Config: changeToPlacementPolicyHcl,
+				Config:    changeToPlacementPolicyHcl,
+				PreConfig: countStoppedBeforeStep4,
 				Check: resource.ComposeAggregateTestCheckFunc(
+					checkStoppedInStep4,
 					// Standalone VM
 					resource.TestCheckResourceAttr("vcd_vm."+t.Name(), "sizing_policy_id", ""),
 					resource.TestCheckResourceAttrPair("vcd_vm."+t.Name(), "placement_policy_id", "vcd_vm_placement_policy.placement1", "id"),
@@ -251,3 +285,28 @@ resource "vcd_vm" "{{.Name}}" {
   {{.PowerCycle}}
 }
 `
+
+// countVmStoppedTasks returns the number of tasks that stopped the VM with the given name in the given VDC
+func countVmStoppedTasks(vdcName, vmName string) (int, error) {
+	conn := createTemporaryVCDConnection(false)
+	_, vdc, err := conn.GetOrgAndVdc(testConfig.VCD.Org, vdcName)
+	if err != nil {
+		return 0, fmt.Errorf(errorRetrievingVdcFromOrg, vdcName, testConfig.VCD.Org, err)
+	}
+	vm, err := vdc.QueryVmByName(vmName)
+	if err != nil {
+		return 0, fmt.Errorf("error retrieving VM %s: %s", vmName, err)
+	}
+	// Query only the tasks of this VM, so that other tasks in the Org cannot push them out of the result
+	tasks, err := conn.Client.QueryTaskList(map[string]string{"object": vm.VM.HREF})
+	if err != nil {
+		return 0, fmt.Errorf("error retrieving tasks of VM %s: %s", vmName, err)
+	}
+	stopped := 0
+	for _, task := range tasks {
+		if strings.Contains(task.OperationFull, "Stopped") {
+			stopped++
+		}
+	}
+	return stopped, nil
+}
