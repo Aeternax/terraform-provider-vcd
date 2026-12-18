@@ -747,6 +747,14 @@ func vmSchemaFunc(vmType typeOfVm) map[string]*schema.Schema {
 			Description:      "True if the update of resource should fail when virtual machine power off needed.",
 			DiffSuppressFunc: suppressFieldAfterImport("prevent_update_power_off"),
 		},
+		"power_cycle_on_placement_policy_change": {
+			Type:     schema.TypeBool,
+			Optional: true,
+			Default:  false,
+			Description: "True if a change of 'placement_policy_id' should power off the VM before the change is applied, " +
+				"for example to move between hosts with a different CPU vendor. Afterwards the VM is powered on according to 'power_on'",
+			DiffSuppressFunc: suppressFieldAfterImport("power_cycle_on_placement_policy_change"),
+		},
 		"sizing_policy_id": {
 			Type:        schema.TypeString,
 			Optional:    true,
@@ -1771,6 +1779,11 @@ func genericResourceVcdVmUpdate(d *schema.ResourceData, meta interface{}, vmType
 		log.Printf("[DEBUG] [VM update] exiting early because only 'network_dhcp_wait_seconds' has change")
 		return genericVcdVmRead(d, meta, "update")
 	}
+	// Same for "power_cycle_on_placement_policy_change", which only changes how a later placement policy change is applied
+	if onlyHasChange("power_cycle_on_placement_policy_change", vmSchemaFunc(vmType), d) {
+		log.Printf("[DEBUG] [VM update] exiting early because only 'power_cycle_on_placement_policy_change' has change")
+		return genericVcdVmRead(d, meta, "update")
+	}
 
 	err := resourceVmHotUpdate(d, meta, vmType)
 	if err != nil {
@@ -1826,6 +1839,37 @@ func resourceVmHotUpdate(d *schema.ResourceData, meta interface{}, vmType typeOf
 		return diag.Errorf("error setting extra configuration: %s", err)
 	}
 
+	// A placement policy change that needs a power cycle is applied with the other changes that need the VM powered off
+	if !placementPolicyNeedsPowerCycle(d) {
+		err = updateVmComputePolicies(d, vm)
+		if err != nil {
+			return diag.FromErr(err)
+		}
+	}
+
+	storageProfileName := d.Get("storage_profile").(string)
+	if d.HasChange("storage_profile") && storageProfileName != "" {
+		storageProfile, err := vdc.FindStorageProfileReference(storageProfileName)
+		if err != nil {
+			return diag.Errorf("[vm update] error retrieving storage profile %s : %s", storageProfileName, err)
+		}
+		_, err = vm.UpdateStorageProfile(storageProfile.HREF)
+		if err != nil {
+			return diag.Errorf("error updating changing storage profile to %s: %s", storageProfileName, err)
+		}
+	}
+
+	return nil
+}
+
+// placementPolicyNeedsPowerCycle returns true when 'placement_policy_id' changes during an update and
+// 'power_cycle_on_placement_policy_change' asks to power off the VM for it
+func placementPolicyNeedsPowerCycle(d *schema.ResourceData) bool {
+	return d.HasChange("placement_policy_id") && d.Get("power_cycle_on_placement_policy_change").(bool)
+}
+
+// updateVmComputePolicies updates the sizing and placement policies of the VM when either of them changed
+func updateVmComputePolicies(d *schema.ResourceData, vm *govcd.VM) error {
 	sizingId, newSizingId := d.GetChange("sizing_policy_id")
 	placementId, newPlacementId := d.GetChange("placement_policy_id")
 
@@ -1854,102 +1898,36 @@ func resourceVmHotUpdate(d *schema.ResourceData, meta interface{}, vmType typeOf
 		// This is done because we need to update both policies at the same time, as not populating one of them will make
 		// that policy to be unassigned from the VM.
 		// Therefore, we need to use the old value if the policy didn't change to preserve it, or update to the new if it changed.
-
-		// Check if we need to power off VM for placement policy change BEFORE reassigning placementId
-		// This is only needed when switching between gen1-amd-nlcp* and NLCP* policies
-		needsPowerCycle := false
-		vmStatusBeforePolicyUpdate := ""
-		if placementPolicyChanged {
-			vcdClient := meta.(*VCDClient)
-			oldPolicyName := ""
-			newPolicyName := ""
-
-			// Get old placement policy name (placementId hasn't been reassigned yet)
-			oldPlacementId, newPlacementIdTemp := d.GetChange("placement_policy_id")
-			if oldPlacementId != nil && oldPlacementId.(string) != "" {
-				oldPolicy, err := vcdClient.GetVdcComputePolicyV2ById(oldPlacementId.(string))
-				if err == nil && oldPolicy != nil {
-					oldPolicyName = oldPolicy.VdcComputePolicyV2.Name
-				}
-			}
-
-			// Get new placement policy name
-			if newPlacementIdTemp != nil && newPlacementIdTemp.(string) != "" {
-				newPolicy, err := vcdClient.GetVdcComputePolicyV2ById(newPlacementIdTemp.(string))
-				if err == nil && newPolicy != nil {
-					newPolicyName = newPolicy.VdcComputePolicyV2.Name
-				}
-			}
-
-			// Check if we're switching between gen1-amd-nlcp* and NLCP* policies
-			oldIsGen1 := strings.HasPrefix(strings.ToLower(oldPolicyName), "gen1-amd-nlcp")
-			oldIsNLCP := strings.HasPrefix(strings.ToUpper(oldPolicyName), "NLCP")
-			newIsGen1 := strings.HasPrefix(strings.ToLower(newPolicyName), "gen1-amd-nlcp")
-			newIsNLCP := strings.HasPrefix(strings.ToUpper(newPolicyName), "NLCP")
-
-			// Need power cycle if switching from gen1-amd-nlcp* to NLCP* or vice versa
-			needsPowerCycle = (oldIsGen1 && newIsNLCP) || (oldIsNLCP && newIsGen1)
-
-			if needsPowerCycle {
-				log.Printf("[DEBUG] Placement policy change requires VM power cycle: %s -> %s", oldPolicyName, newPolicyName)
-				vmStatusBeforePolicyUpdate, err = vm.GetStatus()
-				if err != nil {
-					return diag.Errorf("error getting VM status before placement policy update: %s", err)
-				}
-
-				if vmStatusBeforePolicyUpdate != "POWERED_OFF" {
-					log.Printf("[DEBUG] Powering off VM %s for placement policy update. Previous state %s", vm.VM.Name, vmStatusBeforePolicyUpdate)
-					task, err := vm.Undeploy()
-					if err != nil {
-						return diag.Errorf("error triggering undeploy for VM %s before placement policy update: %s", vm.VM.Name, err)
-					}
-					err = task.WaitTaskCompletion()
-					if err != nil {
-						return diag.Errorf("error waiting for undeploy task for VM %s before placement policy update: %s", vm.VM.Name, err)
-					}
-				}
-			}
-		}
-
-		// Now reassign the IDs for the actual update
 		if placementPolicyChanged {
 			placementId = newPlacementId
 		}
 		if sizingPolicyChanged {
 			sizingId = newSizingId
 		}
-		_, err = vm.UpdateComputePolicyV2(sizingId.(string), placementId.(string), "")
+		_, err := vm.UpdateComputePolicyV2(sizingId.(string), placementId.(string), "")
 		if err != nil {
-			return diag.Errorf("error updating compute policy: %s", err)
-		}
-
-		// If placement policy was changed and VM was powered on, power it back on
-		if needsPowerCycle && vmStatusBeforePolicyUpdate == "POWERED_ON" {
-			log.Printf("[DEBUG] Powering on VM %s after placement policy update", vm.VM.Name)
-			task, err := vm.PowerOn()
-			if err != nil {
-				return diag.Errorf("error powering on VM %s after placement policy update: %s", vm.VM.Name, err)
-			}
-			err = task.WaitTaskCompletion()
-			if err != nil {
-				return diag.Errorf("error waiting for power on task for VM %s after placement policy update: %s", vm.VM.Name, err)
-			}
-		}
-	}
-
-	storageProfileName := d.Get("storage_profile").(string)
-	if d.HasChange("storage_profile") && storageProfileName != "" {
-		storageProfile, err := vdc.FindStorageProfileReference(storageProfileName)
-		if err != nil {
-			return diag.Errorf("[vm update] error retrieving storage profile %s : %s", storageProfileName, err)
-		}
-		_, err = vm.UpdateStorageProfile(storageProfile.HREF)
-		if err != nil {
-			return diag.Errorf("error updating changing storage profile to %s: %s", storageProfileName, err)
+			return fmt.Errorf("error updating compute policy: %s", err)
 		}
 	}
 
 	return nil
+}
+
+// restorePowerAfterFailedColdChange powers a VM back on when it was powered off for a change that then
+// failed, and it was running before and should be running. The original error is always returned.
+func restorePowerAfterFailedColdChange(d *schema.ResourceData, vm *govcd.VM, vmStatusBeforeUpdate string, changeErr error) diag.Diagnostics {
+	if vmStatusBeforeUpdate != "POWERED_ON" || !d.Get("power_on").(bool) {
+		return diag.FromErr(changeErr)
+	}
+	log.Printf("[DEBUG] Powering on VM %s after a failed update", vm.VM.Name)
+	task, err := vm.PowerOn()
+	if err == nil {
+		err = task.WaitTaskCompletion()
+	}
+	if err != nil {
+		return diag.Errorf("%s. The VM was powered off for this change and could not be powered on again: %s", changeErr, err)
+	}
+	return diag.FromErr(changeErr)
 }
 
 func resourceVcdVAppVmUpdateExecute(d *schema.ResourceData, meta interface{}, executionType string, vmType typeOfVm, computePolicy *types.VdcComputePolicy) diag.Diagnostics {
@@ -2005,12 +1983,15 @@ func resourceVcdVAppVmUpdateExecute(d *schema.ResourceData, meta interface{}, ex
 	if executionType == "create" && len(d.Get("network").([]interface{})) > 0 {
 		networksNeedsColdChange = true
 	}
-	log.Printf("[TRACE] VM %s requires cold changes: memory(%t), cpu(%t), network(%t)", vm.VM.Name, memoryNeedsColdChange, cpusNeedsColdChange, networksNeedsColdChange)
+	placementPolicyNeedsColdChange := executionType == "update" && placementPolicyNeedsPowerCycle(d)
+	log.Printf("[TRACE] VM %s requires cold changes: memory(%t), cpu(%t), network(%t), placement policy(%t)", vm.VM.Name,
+		memoryNeedsColdChange, cpusNeedsColdChange, networksNeedsColdChange, placementPolicyNeedsColdChange)
 
 	// this represents fields which have to be changed in cold (with VM power off)
 	if d.HasChanges("cpu_cores", "power_on", "disk", "expose_hardware_virtualization", "boot_image",
 		"hardware_version", "os_type", "description", "cpu_hot_add_enabled",
-		"memory_hot_add_enabled", "firmware", "boot_options.0.efi_secure_boot") || memoryNeedsColdChange || cpusNeedsColdChange || networksNeedsColdChange {
+		"memory_hot_add_enabled", "firmware", "boot_options.0.efi_secure_boot") || memoryNeedsColdChange || cpusNeedsColdChange ||
+		networksNeedsColdChange || placementPolicyNeedsColdChange {
 
 		log.Printf("[TRACE] VM %s has changes: memory(%t), cpus(%t), cpu_cores(%t),"+
 			"power_on(%t), disk(%t), expose_hardware_virtualization(%t),"+
@@ -2037,6 +2018,13 @@ func resourceVcdVAppVmUpdateExecute(d *schema.ResourceData, meta interface{}, ex
 			err = task.WaitTaskCompletion()
 			if err != nil {
 				return diag.Errorf("error waiting for undeploy task for VM %s: %s", vm.VM.Name, err)
+			}
+		}
+
+		if placementPolicyNeedsColdChange {
+			err = updateVmComputePolicies(d, vm)
+			if err != nil {
+				return restorePowerAfterFailedColdChange(d, vm, vmStatusBeforeUpdate, err)
 			}
 		}
 
@@ -2723,6 +2711,7 @@ func resourceVcdVappVmImport(_ context.Context, d *schema.ResourceData, meta int
 	dSet(d, "template_name", defaultImportedValue)
 	dSet(d, "accept_all_eulas", true)
 	dSet(d, "prevent_update_power_off", d.Get("prevent_update_power_off"))
+	dSet(d, "power_cycle_on_placement_policy_change", d.Get("power_cycle_on_placement_policy_change"))
 	dSet(d, "power_on", d.Get("power_on"))
 	dSet(d, "consolidate_disks_on_create", d.Get("consolidate_disks_on_create"))
 	dSet(d, "imported", true)

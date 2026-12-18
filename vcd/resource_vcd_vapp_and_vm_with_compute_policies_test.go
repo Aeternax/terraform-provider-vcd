@@ -27,6 +27,7 @@ func TestAccVcdVAppAndVmWithComputePolicies(t *testing.T) {
 
 	params["SizingPolicy"] = " "
 	params["PlacementPolicy"] = " "
+	params["PowerCycle"] = " "
 	params["FuncName"] = t.Name() + "1-CreateWithDefault"
 	createWithDefaultHcl := templateFill(testAccCheckVcdVappVmAndVmWithComputePolicies, params)
 
@@ -40,8 +41,10 @@ func TestAccVcdVAppAndVmWithComputePolicies(t *testing.T) {
 	params["FuncName"] = t.Name() + "3-CreateWithPolicies"
 	createWithSizingPolicy := templateFill(testAccCheckVcdVappVmAndVmWithComputePolicies, params)
 
+	// Enable power_cycle_on_placement_policy_change in the same apply that changes the placement policy
 	params["SizingPolicy"] = "sizing_policy_id = \"\""
 	params["PlacementPolicy"] = "placement_policy_id = vcd_vm_placement_policy.placement1.id"
+	params["PowerCycle"] = "power_cycle_on_placement_policy_change = true"
 	params["FuncName"] = t.Name() + "4-ChangeToPlacementPolicy"
 	changeToPlacementPolicyHcl := templateFill(testAccCheckVcdVappVmAndVmWithComputePolicies, params)
 
@@ -111,9 +114,13 @@ func TestAccVcdVAppAndVmWithComputePolicies(t *testing.T) {
 					// Standalone VM
 					resource.TestCheckResourceAttr("vcd_vm."+t.Name(), "sizing_policy_id", ""),
 					resource.TestCheckResourceAttrPair("vcd_vm."+t.Name(), "placement_policy_id", "vcd_vm_placement_policy.placement1", "id"),
+					resource.TestCheckResourceAttr("vcd_vm."+t.Name(), "power_cycle_on_placement_policy_change", "true"),
+					resource.TestCheckResourceAttr("vcd_vm."+t.Name(), "status_text", "POWERED_ON"),
 					// vApp VM
 					resource.TestCheckResourceAttr("vcd_vapp_vm."+t.Name(), "sizing_policy_id", ""),
 					resource.TestCheckResourceAttrPair("vcd_vapp_vm."+t.Name(), "placement_policy_id", "vcd_vm_placement_policy.placement1", "id"),
+					resource.TestCheckResourceAttr("vcd_vapp_vm."+t.Name(), "power_cycle_on_placement_policy_change", "true"),
+					resource.TestCheckResourceAttr("vcd_vapp_vm."+t.Name(), "status_text", "POWERED_ON"),
 				),
 			},
 			{
@@ -222,6 +229,7 @@ resource "vcd_vapp_vm" "{{.Name}}" {
 
   {{.SizingPolicy}}
   {{.PlacementPolicy}}
+  {{.PowerCycle}}
 }
 
 resource "vcd_vm" "{{.Name}}" {
@@ -240,5 +248,6 @@ resource "vcd_vm" "{{.Name}}" {
 
   {{.SizingPolicy}}
   {{.PlacementPolicy}}
+  {{.PowerCycle}}
 }
 `
