@@ -4,6 +4,7 @@ package vcd
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -31,6 +32,8 @@ func TestAccVcdVAppAndVmWithComputePolicies(t *testing.T) {
 	params["SizingPolicy"] = " "
 	params["PlacementPolicy"] = " "
 	params["PowerCycle"] = " "
+	params["PowerOn"] = "true"
+	params["HardwareVersion"] = "vmx-14"
 	params["FuncName"] = t.Name() + "1-CreateWithDefault"
 	createWithDefaultHcl := templateFill(testAccCheckVcdVappVmAndVmWithComputePolicies, params)
 
@@ -56,6 +59,29 @@ func TestAccVcdVAppAndVmWithComputePolicies(t *testing.T) {
 	params["FuncName"] = t.Name() + "5-BothPolicies"
 	bothPoliciesHcl := templateFill(testAccCheckVcdVappVmAndVmWithComputePolicies, params)
 
+	// A placement policy change with power cycle, together with a hardware version that VCD rejects. The VMs are
+	// powered off for the placement policy change, and the update fails after it, so they must be powered on again.
+	params["PlacementPolicy"] = "placement_policy_id = vcd_vm_placement_policy.placement2.id"
+	params["HardwareVersion"] = "vmx-999"
+	params["FuncName"] = t.Name() + "6-FailAfterPowerCycle"
+	failAfterPowerCycleHcl := templateFill(testAccCheckVcdVappVmAndVmWithComputePolicies, params)
+
+	params["HardwareVersion"] = "vmx-14"
+	params["FuncName"] = t.Name() + "7-AfterFailedPowerCycle"
+	afterFailedPowerCycleHcl := templateFill(testAccCheckVcdVappVmAndVmWithComputePolicies, params)
+
+	// Same failure with power_on = false: the VMs must stay powered off
+	params["PlacementPolicy"] = "placement_policy_id = vcd_vm_placement_policy.placement1.id"
+	params["HardwareVersion"] = "vmx-999"
+	params["PowerOn"] = "false"
+	params["FuncName"] = t.Name() + "8-FailAfterPowerCycleWithPowerOff"
+	failAfterPowerCycleWithPowerOffHcl := templateFill(testAccCheckVcdVappVmAndVmWithComputePolicies, params)
+
+	params["HardwareVersion"] = "vmx-14"
+	params["PowerOn"] = "true"
+	params["FuncName"] = t.Name() + "9-AfterFailedPowerCycleWithPowerOff"
+	afterFailedPowerCycleWithPowerOffHcl := templateFill(testAccCheckVcdVappVmAndVmWithComputePolicies, params)
+
 	if vcdShortTest {
 		t.Skip(acceptanceTestsSkipped)
 		return
@@ -66,6 +92,10 @@ func TestAccVcdVAppAndVmWithComputePolicies(t *testing.T) {
 	debugPrintf("#[DEBUG] CONFIGURATION 3: %s\n", createWithSizingPolicy)
 	debugPrintf("#[DEBUG] CONFIGURATION 4: %s\n", changeToPlacementPolicyHcl)
 	debugPrintf("#[DEBUG] CONFIGURATION 5: %s\n", bothPoliciesHcl)
+	debugPrintf("#[DEBUG] CONFIGURATION 6: %s\n", failAfterPowerCycleHcl)
+	debugPrintf("#[DEBUG] CONFIGURATION 7: %s\n", afterFailedPowerCycleHcl)
+	debugPrintf("#[DEBUG] CONFIGURATION 8: %s\n", failAfterPowerCycleWithPowerOffHcl)
+	debugPrintf("#[DEBUG] CONFIGURATION 9: %s\n", afterFailedPowerCycleWithPowerOffHcl)
 
 	// Step 4 must power cycle both VMs, as it enables power_cycle_on_placement_policy_change while it changes the
 	// placement policy. The VMs are powered on before and after, so count the tasks that stopped each VM.
@@ -94,6 +124,28 @@ func TestAccVcdVAppAndVmWithComputePolicies(t *testing.T) {
 			}
 		}
 		return nil
+	}
+
+	// The power state after a failed apply is checked before the next step applies its configuration
+	var vmStatusAfterFailure error
+	checkVmStatusAfterFailure := func(wantStatus string) func() {
+		return func() {
+			vmStatusAfterFailure = nil
+			for _, vmName := range vmNames {
+				status, err := getVmStatus(t.Name(), vmName)
+				if err != nil {
+					vmStatusAfterFailure = err
+					return
+				}
+				if status != wantStatus {
+					vmStatusAfterFailure = fmt.Errorf("VM %s is %s after the failed update, want %s", vmName, status, wantStatus)
+					return
+				}
+			}
+		}
+	}
+	vmStatusAfterFailureCheck := func(s *terraform.State) error {
+		return vmStatusAfterFailure
 	}
 
 	resource.Test(t, resource.TestCase{
@@ -166,6 +218,34 @@ func TestAccVcdVAppAndVmWithComputePolicies(t *testing.T) {
 					// vApp VM
 					resource.TestCheckResourceAttrPair("vcd_vapp_vm."+t.Name(), "sizing_policy_id", "vcd_vm_sizing_policy.sizing1", "id"),
 					resource.TestCheckResourceAttrPair("vcd_vapp_vm."+t.Name(), "placement_policy_id", "vcd_vm_placement_policy.placement1", "id"),
+				),
+			},
+			{
+				Config:      failAfterPowerCycleHcl,
+				ExpectError: regexp.MustCompile(`error changing VM spec section`),
+			},
+			{
+				Config:    afterFailedPowerCycleHcl,
+				PreConfig: checkVmStatusAfterFailure("POWERED_ON"),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					vmStatusAfterFailureCheck,
+					resource.TestCheckResourceAttrPair("vcd_vm."+t.Name(), "placement_policy_id", "vcd_vm_placement_policy.placement2", "id"),
+					resource.TestCheckResourceAttrPair("vcd_vapp_vm."+t.Name(), "placement_policy_id", "vcd_vm_placement_policy.placement2", "id"),
+				),
+			},
+			{
+				Config:      failAfterPowerCycleWithPowerOffHcl,
+				ExpectError: regexp.MustCompile(`error changing VM spec section`),
+			},
+			{
+				Config:    afterFailedPowerCycleWithPowerOffHcl,
+				PreConfig: checkVmStatusAfterFailure("POWERED_OFF"),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					vmStatusAfterFailureCheck,
+					resource.TestCheckResourceAttrPair("vcd_vm."+t.Name(), "placement_policy_id", "vcd_vm_placement_policy.placement1", "id"),
+					resource.TestCheckResourceAttrPair("vcd_vapp_vm."+t.Name(), "placement_policy_id", "vcd_vm_placement_policy.placement1", "id"),
+					resource.TestCheckResourceAttr("vcd_vm."+t.Name(), "status_text", "POWERED_ON"),
+					resource.TestCheckResourceAttr("vcd_vapp_vm."+t.Name(), "status_text", "POWERED_ON"),
 				),
 			},
 		},
@@ -255,11 +335,11 @@ resource "vcd_vapp_vm" "{{.Name}}" {
   cpus             = 1
   cpu_cores        = 1
   os_type          = "sles11_64Guest"
-  hardware_version = "vmx-14"
+  hardware_version = "{{.HardwareVersion}}"
   computer_name    = "foo"
   catalog_name     = "{{.Catalog}}"
   boot_image       = "{{.Media}}"
-  power_on         = "true"
+  power_on         = "{{.PowerOn}}"
 
   {{.SizingPolicy}}
   {{.PlacementPolicy}}
@@ -274,11 +354,11 @@ resource "vcd_vm" "{{.Name}}" {
   cpus              = 1
   cpu_cores         = 1
   os_type           = "sles11_64Guest"
-  hardware_version  = "vmx-14"
+  hardware_version  = "{{.HardwareVersion}}"
   computer_name     = "foo"
   catalog_name      = "{{.Catalog}}"
   boot_image        = "{{.Media}}"
-  power_on          = "true"
+  power_on          = "{{.PowerOn}}"
 
   {{.SizingPolicy}}
   {{.PlacementPolicy}}
@@ -309,4 +389,18 @@ func countVmStoppedTasks(vdcName, vmName string) (int, error) {
 		}
 	}
 	return stopped, nil
+}
+
+// getVmStatus returns the power state of the VM with the given name in the given VDC
+func getVmStatus(vdcName, vmName string) (string, error) {
+	conn := createTemporaryVCDConnection(false)
+	_, vdc, err := conn.GetOrgAndVdc(testConfig.VCD.Org, vdcName)
+	if err != nil {
+		return "", fmt.Errorf(errorRetrievingVdcFromOrg, vdcName, testConfig.VCD.Org, err)
+	}
+	vm, err := vdc.QueryVmByName(vmName)
+	if err != nil {
+		return "", fmt.Errorf("error retrieving VM %s: %s", vmName, err)
+	}
+	return vm.GetStatus()
 }

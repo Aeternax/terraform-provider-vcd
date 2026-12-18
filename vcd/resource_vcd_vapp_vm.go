@@ -1927,28 +1927,26 @@ func updateVmComputePolicies(d *schema.ResourceData, vm *govcd.VM) error {
 	return nil
 }
 
-// powerOnAfterFailedUpdate powers on a VM that an update powered off and that should be running, when the
-// update failed before it could power the VM on again. It keeps the diagnostics of the update and adds an
-// error when the VM cannot be powered on.
-func powerOnAfterFailedUpdate(d *schema.ResourceData, vm *govcd.VM, diags diag.Diagnostics) diag.Diagnostics {
-	if !d.Get("power_on").(bool) {
+// powerOnAfterFailedUpdate powers on a VM that an update powered off, when the update failed before it
+// could power the VM on again and powerOnRequested is set. getStatus and powerOn are the status and power
+// on operations of the VM. It keeps the diagnostics of the update and adds an error when the VM cannot be
+// powered on.
+func powerOnAfterFailedUpdate(vmName string, powerOnRequested bool, getStatus func() (string, error), powerOn func() error,
+	diags diag.Diagnostics) diag.Diagnostics {
+	if !powerOnRequested {
 		return diags
 	}
-	status, err := vm.GetStatus()
+	status, err := getStatus()
 	if err == nil && status == "POWERED_ON" {
 		return diags
 	}
 	if err == nil {
-		log.Printf("[DEBUG] Powering on VM %s after a failed update", vm.VM.Name)
-		var task govcd.Task
-		task, err = vm.PowerOn()
-		if err == nil {
-			err = task.WaitTaskCompletion()
-		}
+		log.Printf("[DEBUG] Powering on VM %s after a failed update", vmName)
+		err = powerOn()
 	}
 	if err != nil {
 		return append(diags, diag.Errorf("VM %s was powered off for this update and could not be powered on again: %s",
-			vm.VM.Name, err)...)
+			vmName, err)...)
 	}
 	return diags
 }
@@ -2049,7 +2047,15 @@ func resourceVcdVAppVmUpdateExecute(d *schema.ResourceData, meta interface{}, ex
 				vmToPowerOn := vm
 				defer func() {
 					if result.HasError() {
-						result = powerOnAfterFailedUpdate(d, vmToPowerOn, result)
+						powerOn := func() error {
+							task, err := vmToPowerOn.PowerOn()
+							if err != nil {
+								return err
+							}
+							return task.WaitTaskCompletion()
+						}
+						result = powerOnAfterFailedUpdate(vmToPowerOn.VM.Name, d.Get("power_on").(bool),
+							vmToPowerOn.GetStatus, powerOn, result)
 					}
 				}()
 			}
