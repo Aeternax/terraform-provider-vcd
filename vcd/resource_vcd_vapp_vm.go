@@ -2042,11 +2042,20 @@ func resourceVcdVAppVmUpdateExecute(d *schema.ResourceData, meta interface{}, ex
 			}
 			if placementPolicyNeedsColdChange && vmStatusBeforeUpdate == "POWERED_ON" {
 				// The VM was only powered off because power_cycle_on_placement_policy_change asked for it. When a
-				// later step fails, power it on again instead of leaving it off. Later steps reassign 'vm' and
-				// leave it nil when they fail, so keep a reference to the VM.
-				vmToPowerOn := vm
+				// later step fails, power it on again instead of leaving it off. Later steps reassign 'vm', leave it
+				// nil or empty it when they fail, so retrieve the VM again by its HREF.
+				vmHref, vmName := vm.VM.HREF, vm.VM.Name
 				defer func() {
 					if result.HasError() {
+						var vmToPowerOn *govcd.VM
+						getStatus := func() (string, error) {
+							var err error
+							vmToPowerOn, err = vcd.Client.GetVMByHref(vmHref)
+							if err != nil {
+								return "", err
+							}
+							return vmToPowerOn.GetStatus()
+						}
 						powerOn := func() error {
 							task, err := vmToPowerOn.PowerOn()
 							if err != nil {
@@ -2054,8 +2063,7 @@ func resourceVcdVAppVmUpdateExecute(d *schema.ResourceData, meta interface{}, ex
 							}
 							return task.WaitTaskCompletion()
 						}
-						result = powerOnAfterFailedUpdate(vmToPowerOn.VM.Name, d.Get("power_on").(bool),
-							vmToPowerOn.GetStatus, powerOn, result)
+						result = powerOnAfterFailedUpdate(vmName, d.Get("power_on").(bool), getStatus, powerOn, result)
 					}
 				}()
 			}

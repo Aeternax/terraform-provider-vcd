@@ -32,6 +32,7 @@ func TestAccVcdVAppAndVmWithComputePolicies(t *testing.T) {
 	params["SizingPolicy"] = " "
 	params["PlacementPolicy"] = " "
 	params["PowerCycle"] = " "
+	params["PreventPowerOff"] = " "
 	params["PowerOn"] = "true"
 	params["HardwareVersion"] = "vmx-14"
 	params["FuncName"] = t.Name() + "1-CreateWithDefault"
@@ -82,6 +83,18 @@ func TestAccVcdVAppAndVmWithComputePolicies(t *testing.T) {
 	params["FuncName"] = t.Name() + "9-AfterFailedPowerCycleWithPowerOff"
 	afterFailedPowerCycleWithPowerOffHcl := templateFill(testAccCheckVcdVappVmAndVmWithComputePolicies, params)
 
+	// A placement policy change with power cycle on a running VM with prevent_update_power_off must fail without
+	// powering off the VM or changing its policies
+	params["PlacementPolicy"] = "placement_policy_id = vcd_vm_placement_policy.placement2.id"
+	params["PreventPowerOff"] = "prevent_update_power_off = true"
+	params["FuncName"] = t.Name() + "10-PreventPowerCycle"
+	preventPowerCycleHcl := templateFill(testAccCheckVcdVappVmAndVmWithComputePolicies, params)
+
+	params["PlacementPolicy"] = "placement_policy_id = vcd_vm_placement_policy.placement1.id"
+	params["PreventPowerOff"] = " "
+	params["FuncName"] = t.Name() + "11-AfterPreventPowerCycle"
+	afterPreventPowerCycleHcl := templateFill(testAccCheckVcdVappVmAndVmWithComputePolicies, params)
+
 	if vcdShortTest {
 		t.Skip(acceptanceTestsSkipped)
 		return
@@ -96,6 +109,8 @@ func TestAccVcdVAppAndVmWithComputePolicies(t *testing.T) {
 	debugPrintf("#[DEBUG] CONFIGURATION 7: %s\n", afterFailedPowerCycleHcl)
 	debugPrintf("#[DEBUG] CONFIGURATION 8: %s\n", failAfterPowerCycleWithPowerOffHcl)
 	debugPrintf("#[DEBUG] CONFIGURATION 9: %s\n", afterFailedPowerCycleWithPowerOffHcl)
+	debugPrintf("#[DEBUG] CONFIGURATION 10: %s\n", preventPowerCycleHcl)
+	debugPrintf("#[DEBUG] CONFIGURATION 11: %s\n", afterPreventPowerCycleHcl)
 
 	// Step 4 must power cycle both VMs, as it enables power_cycle_on_placement_policy_change while it changes the
 	// placement policy. The VMs are powered on before and after, so count the tasks that stopped each VM.
@@ -146,6 +161,64 @@ func TestAccVcdVAppAndVmWithComputePolicies(t *testing.T) {
 	}
 	vmStatusAfterFailureCheck := func(s *terraform.State) error {
 		return vmStatusAfterFailure
+	}
+
+	// Step 10 must leave the VMs untouched: still powered on, not stopped and with the same placement policy
+	type vmSnapshot struct {
+		stoppedTasks      int
+		placementPolicyId string
+	}
+	snapshotBeforeStep10 := map[string]vmSnapshot{}
+	var snapshotErr, untouchedErr error
+	takeSnapshotBeforeStep10 := func() {
+		for _, vmName := range vmNames {
+			var snapshot vmSnapshot
+			snapshot.stoppedTasks, snapshotErr = countVmStoppedTasks(t.Name(), vmName)
+			if snapshotErr != nil {
+				return
+			}
+			snapshot.placementPolicyId, snapshotErr = getVmPlacementPolicyId(t.Name(), vmName)
+			if snapshotErr != nil {
+				return
+			}
+			snapshotBeforeStep10[vmName] = snapshot
+		}
+	}
+	checkUntouchedSinceStep10 := func() {
+		untouchedErr = snapshotErr
+		if untouchedErr != nil {
+			return
+		}
+		for _, vmName := range vmNames {
+			status, err := getVmStatus(t.Name(), vmName)
+			if err == nil && status != "POWERED_ON" {
+				err = fmt.Errorf("VM %s is %s, want POWERED_ON", vmName, status)
+			}
+			if err != nil {
+				untouchedErr = err
+				return
+			}
+			stopped, err := countVmStoppedTasks(t.Name(), vmName)
+			if err == nil && stopped != snapshotBeforeStep10[vmName].stoppedTasks {
+				err = fmt.Errorf("VM %s was powered off although prevent_update_power_off is true", vmName)
+			}
+			if err != nil {
+				untouchedErr = err
+				return
+			}
+			placementPolicyId, err := getVmPlacementPolicyId(t.Name(), vmName)
+			if err == nil && placementPolicyId != snapshotBeforeStep10[vmName].placementPolicyId {
+				err = fmt.Errorf("placement policy of VM %s changed from %s to %s although the update was stopped",
+					vmName, snapshotBeforeStep10[vmName].placementPolicyId, placementPolicyId)
+			}
+			if err != nil {
+				untouchedErr = err
+				return
+			}
+		}
+	}
+	untouchedSinceStep10Check := func(s *terraform.State) error {
+		return untouchedErr
 	}
 
 	resource.Test(t, resource.TestCase{
@@ -248,6 +321,20 @@ func TestAccVcdVAppAndVmWithComputePolicies(t *testing.T) {
 					resource.TestCheckResourceAttr("vcd_vapp_vm."+t.Name(), "status_text", "POWERED_ON"),
 				),
 			},
+			{
+				Config:      preventPowerCycleHcl,
+				PreConfig:   takeSnapshotBeforeStep10,
+				ExpectError: regexp.MustCompile("update stopped: VM needs to power off"),
+			},
+			{
+				Config:    afterPreventPowerCycleHcl,
+				PreConfig: checkUntouchedSinceStep10,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					untouchedSinceStep10Check,
+					resource.TestCheckResourceAttrPair("vcd_vm."+t.Name(), "placement_policy_id", "vcd_vm_placement_policy.placement1", "id"),
+					resource.TestCheckResourceAttrPair("vcd_vapp_vm."+t.Name(), "placement_policy_id", "vcd_vm_placement_policy.placement1", "id"),
+				),
+			},
 		},
 	})
 	postTestChecks(t)
@@ -344,6 +431,7 @@ resource "vcd_vapp_vm" "{{.Name}}" {
   {{.SizingPolicy}}
   {{.PlacementPolicy}}
   {{.PowerCycle}}
+  {{.PreventPowerOff}}
 }
 
 resource "vcd_vm" "{{.Name}}" {
@@ -363,6 +451,7 @@ resource "vcd_vm" "{{.Name}}" {
   {{.SizingPolicy}}
   {{.PlacementPolicy}}
   {{.PowerCycle}}
+  {{.PreventPowerOff}}
 }
 `
 
@@ -403,4 +492,21 @@ func getVmStatus(vdcName, vmName string) (string, error) {
 		return "", fmt.Errorf("error retrieving VM %s: %s", vmName, err)
 	}
 	return vm.GetStatus()
+}
+
+// getVmPlacementPolicyId returns the ID of the placement policy of the VM with the given name in the given VDC
+func getVmPlacementPolicyId(vdcName, vmName string) (string, error) {
+	conn := createTemporaryVCDConnection(false)
+	_, vdc, err := conn.GetOrgAndVdc(testConfig.VCD.Org, vdcName)
+	if err != nil {
+		return "", fmt.Errorf(errorRetrievingVdcFromOrg, vdcName, testConfig.VCD.Org, err)
+	}
+	vm, err := vdc.QueryVmByName(vmName)
+	if err != nil {
+		return "", fmt.Errorf("error retrieving VM %s: %s", vmName, err)
+	}
+	if vm.VM.ComputePolicy == nil || vm.VM.ComputePolicy.VmPlacementPolicy == nil {
+		return "", nil
+	}
+	return vm.VM.ComputePolicy.VmPlacementPolicy.ID, nil
 }
